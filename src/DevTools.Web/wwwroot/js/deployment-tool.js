@@ -17,7 +17,7 @@
   const when = value => value ? new Date(value).toLocaleString() : '';
   const plural = (count, word) => `${count.toLocaleString()} ${word}${count === 1 ? '' : 's'}`;
   const statusLabels = { Uploaded:'Ready', Deploying:'Deploying', Deployed:'Deployed', Failed:'Failed', Restored:'Failed · restored', RollingBack:'Rolling back', RolledBack:'Rolled back', Interrupted:'Interrupted' };
-  const eventLabels = { Uploaded:'Uploaded', DeployStarted:'Deployment started', Deployed:'Deployed', DeployFailed:'Deployment failed', Restored:'Deployment failed · restored', RollbackStarted:'Rollback started', RolledBack:'Rolled back', RollbackFailed:'Rollback failed', Interrupted:'Interrupted' };
+  const eventLabels = { Uploaded:'Uploaded', DeployStarted:'Deployment started', Deployed:'Deployed', DeployFailed:'Deployment failed', Restored:'Deployment failed · restored', RollbackStarted:'Rollback started', RolledBack:'Rolled back', RollbackFailed:'Rollback failed', Interrupted:'Interrupted', DeployCancelled:'Deployment cancelled', RollbackCancelled:'Rollback cancelled' };
   const statusClass = status => `deploy-status-${String(status).toLowerCase()}`;
   const busy = () => job && job.status === 'running';
 
@@ -77,7 +77,7 @@
         if (latest && latest.jobId !== job?.jobId && (!job || new Date(latest.startedAt) > new Date(job.startedAt))) {
           job = latest; renderJob(); await loadPackages();
           if (latest.status === 'running') { startPolling(); notify(`${latest.kind === 'rollback' ? 'A rollback' : 'A deployment'} was started for this system.`); }
-          else notify(jobTitle(), latest.status !== 'succeeded');
+          else notify(jobTitle(), !['succeeded', 'cancelled'].includes(latest.status));
         }
       } catch { /* the next tick retries */ }
     }, 3000);
@@ -648,7 +648,7 @@
   const stepIcon = status => ({ done:'✓', running:'', failed:'✕', skipped:'–', cancelled:'–', pending:'' }[status] ?? '');
   const jobTitle = () => {
     const verb = job.kind === 'rollback' ? 'Rollback' : 'Deployment';
-    return { running:`${verb} in progress`, succeeded:`${verb} completed`, restored:'Deployment failed · previous version restored', failed:`${verb} failed` }[job.status] || verb;
+    return { running:job.cancelRequested ? `Cancelling ${verb.toLowerCase()}…` : `${verb} in progress`, succeeded:`${verb} completed`, restored:'Deployment failed · previous version restored', failed:`${verb} failed`, cancelled:`${verb} cancelled` }[job.status] || verb;
   };
 
   // The panel is rebuilt on every poll, so the activity log's open/closed state and scroll position are carried over:
@@ -660,19 +660,30 @@
     const packageName = packages.find(item => item.id === job.packageId)?.fileName || 'package';
     if (logState.jobId !== job.jobId) logState = { jobId:job.jobId, open:null };
     const log = byId('deploy-job-log'), atBottom = !log || log.scrollTop + log.clientHeight >= log.scrollHeight - 8, scrollTop = log?.scrollTop ?? 0;
-    const logOpen = logState.open ?? ['failed', 'restored'].includes(job.status);
+    const logOpen = logState.open ?? ['failed', 'restored', 'cancelled'].includes(job.status);
     host.className = `deploy-card deploy-job deploy-job-${job.status}`;
     host.innerHTML = `
       <div class="deploy-job-head">
         <div><span class="eyebrow">${job.kind === 'rollback' ? 'ROLLBACK' : 'DEPLOYMENT'}</span><h2>${escapeHtml(jobTitle())}</h2><p>${escapeHtml(packageName)} · started ${when(job.startedAt)}${job.completedAt ? ` · finished ${when(job.completedAt)}` : ''}${job.backupFileName ? ` · backup ${escapeHtml(job.backupFileName)}` : ''}</p></div>
-        ${job.status === 'running' ? '<span class="spinner-border text-primary" role="status" aria-label="Running"></span>' : ''}
+        ${job.status === 'running' ? `<div class="deploy-job-actions">${job.canCancel ? `<button type="button" class="btn btn-outline-danger btn-sm" id="deploy-job-cancel">Cancel ${job.kind === 'rollback' ? 'rollback' : 'deployment'}</button>` : `<span class="deploy-job-cancel-note">${job.cancelRequested ? 'Cancelling…' : 'Can’t cancel while files are being replaced'}</span>`}<span class="spinner-border text-primary" role="status" aria-label="Running"></span></div>` : ''}
       </div>
       ${job.error ? `<div class="deploy-error">${escapeHtml(job.error)}</div>` : ''}
       <ol class="deploy-steps">${job.steps.map(step => `<li class="deploy-step step-${step.status}"><span class="deploy-step-mark">${step.status === 'running' ? '<span class="spinner-border spinner-border-sm"></span>' : stepIcon(step.status)}</span><span><strong>${escapeHtml(step.label)}</strong>${step.detail ? `<small>${escapeHtml(step.detail)}</small>` : ''}</span></li>`).join('')}</ol>
       <details class="deploy-log" ${logOpen ? 'open' : ''}><summary>Activity log (${job.log.length})</summary><div id="deploy-job-log" class="deploy-log-lines">${job.log.map(line => `<div class="log-${line.level}"><time>${new Date(line.at).toLocaleTimeString()}</time><span>${escapeHtml(line.message)}</span></div>`).join('')}</div></details>`;
     const newLog = byId('deploy-job-log'); if (newLog) newLog.scrollTop = atBottom ? newLog.scrollHeight : scrollTop;
     host.querySelector('details.deploy-log')?.addEventListener('toggle', event => { logState.open = event.currentTarget.open; });
+    byId('deploy-job-cancel')?.addEventListener('click', cancelJob);
     renderPackages();
+  };
+
+  // Cancel is only offered while it's safe (preparing, backing up, or waiting for app pools and services);
+  // the server re-checks, since the job may have moved on to replacing files in the meantime.
+  const cancelJob = async () => {
+    if (!job || !confirm(`Cancel this ${job.kind === 'rollback' ? 'rollback' : 'deployment'}?\n\nWhile stopping: nothing is changed and stopped app pools and services are started again.\nWhile starting: the files stay as they are and the remaining app pools and services are left for you to start.`)) return;
+    const button = byId('deploy-job-cancel');
+    if (button) { button.disabled = true; button.textContent = 'Cancelling…'; }
+    try { job = await jsonRequest(`/api/deployment/jobs/${job.jobId}/cancel`, 'POST'); renderJob(); }
+    catch (error) { notify(error.message, true); if (button) { button.disabled = false; button.textContent = `Cancel ${job.kind === 'rollback' ? 'rollback' : 'deployment'}`; } }
   };
 
   // Fast polling while a job runs: progress every second, and the package list (status and history) whenever
@@ -690,7 +701,7 @@
         lastSteps = steps;
         if (!busy()) {
           stopPolling(); await loadPackages();
-          notify(jobTitle(), job.status !== 'succeeded');
+          notify(jobTitle(), !['succeeded', 'cancelled'].includes(job.status));
         }
       } catch (error) { stopPolling(); notify(error.message, true); }
     }, 1000);

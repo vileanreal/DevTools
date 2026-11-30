@@ -121,6 +121,10 @@ public sealed class DeploymentController(
     public ActionResult<ApiResult<DeploymentJobStatus?>> LatestJob(int systemId) =>
         Ok(ApiResult<DeploymentJobStatus?>.Ok(jobs.GetLatestForSystem(systemId)));
 
+    [HttpPost("jobs/{jobId}/cancel")]
+    public Task<ActionResult<ApiResult<DeploymentJobStatus>>> CancelJob(string jobId) =>
+        Run(() => Task.FromResult(jobs.CancelJob(jobId, Actor)));
+
     [HttpGet("jobs/{jobId}")]
     public ActionResult<ApiResult<DeploymentJobStatus>> Job(string jobId) =>
         jobs.Get(jobId) is { } status ? Ok(ApiResult<DeploymentJobStatus>.Ok(status)) : NotFound(ApiResult<DeploymentJobStatus>.Fail("Job not found."));

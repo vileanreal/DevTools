@@ -19,6 +19,8 @@ public interface IDeploymentJobService : IDeploymentJobRegistry
     Task<DeploymentJobStatus> StartDeployAsync(int packageId, DeployPackageRequest request, string? actor, CancellationToken cancellationToken);
     Task<DeploymentJobStatus> StartRollbackAsync(int packageId, string? actor, CancellationToken cancellationToken);
     DeploymentJobStatus? Get(string jobId);
+    /// <summary>Asks a running job to stop. Only accepted while it is preparing, backing up, or waiting for app pools and services.</summary>
+    DeploymentJobStatus CancelJob(string jobId, string? actor);
     DeploymentJobStatus? GetLatestForSystem(int systemId);
 }
 
@@ -59,6 +61,31 @@ public sealed class DeploymentJobService(
         public DateTimeOffset? CompletedAt { get; private set; }
         public string? Error { get; private set; }
         public string? BackupFileName { get; set; }
+        public string? CancelledBy { get; private set; }
+        private readonly CancellationTokenSource _cancellation = new();
+        public CancellationToken CancellationToken => _cancellation.Token;
+        public bool CancelRequested { get; private set; }
+
+        /// <summary>
+        /// Cancelling is allowed while preparing, backing up, or stopping/starting app pools and services, and never while
+        /// files are being patched or restored. It is decided under the same lock that moves the job between steps, so
+        /// a request can't slip in once patching has begun.
+        /// </summary>
+        private bool CanCancelLocked => Status == "running" && !CancelRequested
+            && _steps.FirstOrDefault(step => step.Status == "running").Key is DeploymentSteps.Prepare or DeploymentSteps.Backup or DeploymentSteps.Stop or DeploymentSteps.Start;
+
+        public bool TryCancel(string? actor)
+        {
+            lock (_gate)
+            {
+                if (!CanCancelLocked) return false;
+                CancelRequested = true;
+                CancelledBy = actor;
+                _log.Add(new DeploymentLogLine(DateTimeOffset.UtcNow, "warn", string.IsNullOrWhiteSpace(actor) ? "Cancel requested." : $"Cancel requested by {actor}."));
+            }
+            _cancellation.Cancel();
+            return true;
+        }
 
         private static string FormatDuration(TimeSpan value) =>
             value.TotalSeconds < 60 ? $"{value.TotalSeconds:0.0} s" : $"{(int)value.TotalMinutes} min {value.Seconds} s";
@@ -94,9 +121,10 @@ public sealed class DeploymentJobService(
             {
                 var lines = new List<string>();
                 if (!string.IsNullOrWhiteSpace(Actor)) lines.Add($"By: {Actor}");
+                if (CancelRequested) lines.Add(string.IsNullOrWhiteSpace(CancelledBy) ? "Cancelled" : $"Cancelled by: {CancelledBy}");
                 if (CompletedAt is { } completed) lines.Add($"Duration: {FormatDuration(completed - StartedAt)}");
                 var failed = _steps.FirstOrDefault(step => step.Status == "failed");
-                if (failed.Key is not null) lines.Add($"Failed at: {StepLabels.GetValueOrDefault(failed.Key, failed.Key)}");
+                if (failed.Key is not null) lines.Add($"{(CancelRequested ? "Cancelled at" : "Failed at")}: {StepLabels.GetValueOrDefault(failed.Key, failed.Key)}");
                 if (!string.IsNullOrWhiteSpace(error)) lines.Add($"Error: {error}");
                 lines.AddRange(_summaries);
                 return string.Join('\n', lines);
@@ -139,7 +167,7 @@ public sealed class DeploymentJobService(
             {
                 return new DeploymentJobStatus(JobId, SystemId, PackageId, Kind, Status,
                     _steps.Select(step => new DeploymentStepDto(step.Key, StepLabels.GetValueOrDefault(step.Key, step.Key), step.Status, step.Detail)).ToList(),
-                    _log.ToList(), StartedAt, CompletedAt, Error, BackupFileName);
+                    _log.ToList(), StartedAt, CompletedAt, Error, BackupFileName, CanCancelLocked, CancelRequested);
             }
         }
     }
@@ -150,6 +178,17 @@ public sealed class DeploymentJobService(
     public bool IsBusy(int systemId) => _active.ContainsKey(systemId);
 
     public DeploymentJobStatus? Get(string jobId) => _jobs.TryGetValue(jobId, out var job) ? job.Snapshot() : null;
+
+    public DeploymentJobStatus CancelJob(string jobId, string? actor)
+    {
+        if (!_jobs.TryGetValue(jobId, out var job)) throw new KeyNotFoundException("Job not found.");
+        if (job.Status != "running") throw new InvalidOperationException("This job has already finished.");
+        if (!job.TryCancel(actor))
+            throw new InvalidOperationException(job.CancelRequested
+                ? "Cancel was already requested."
+                : "It can't be cancelled while files are being replaced or restored. Cancel is available again while it waits for app pools and services to start.");
+        return job.Snapshot();
+    }
 
     public DeploymentJobStatus? GetLatestForSystem(int systemId) =>
         _active.TryGetValue(systemId, out var active)
@@ -247,10 +286,11 @@ public sealed class DeploymentJobService(
 
         var job = Register(package.DeploymentSystemId, package.Id, "rollback", actor, [DeploymentSteps.Stop, DeploymentSteps.Restore, DeploymentSteps.Start]);
         job.BackupFileName = Path.GetFileName(package.BackupPath);
+        var previousStatus = package.Status;
         package.Status = DeploymentPackageStatuses.RollingBack;
         package.Events.Add(new DeploymentEvent { Kind = DeploymentEventKinds.RollbackStarted, AtUtc = DateTime.UtcNow, Detail = string.IsNullOrWhiteSpace(actor) ? $"Backup: {job.BackupFileName}" : $"By: {actor}\nBackup: {job.BackupFileName}" });
         await database.SaveChangesAsync(cancellationToken);
-        _ = Task.Run(() => RunRollbackAsync(job, package.BackupPath!, package.ManifestJson));
+        _ = Task.Run(() => RunRollbackAsync(job, package.BackupPath!, package.ManifestJson, previousStatus));
         job.Log("info", $"Rolling back {package.FileName} using {job.BackupFileName}.");
         return job.Snapshot();
     }
@@ -270,6 +310,7 @@ public sealed class DeploymentJobService(
         string finalStatus = DeploymentPackageStatuses.Failed;
         string? error = null;
         string? manifestJson = null;
+        var cancelled = false;
         try
         {
             // Extract only the selected module folders, in one pass over the archive.
@@ -280,18 +321,37 @@ public sealed class DeploymentJobService(
             {
                 var located = DeploymentPackageLayout.Locate(entry, wrapper);
                 return located is { } value && folders.TryGetValue(value.Folder, out var moduleName) ? $"{moduleName}/{value.RelativePath}" : null;
-            }, _ => { if (++extracted % 250 == 0) job.Step(DeploymentSteps.Prepare, "running", $"{extracted:N0} files extracted"); }, CancellationToken.None));
+            }, _ => { if (++extracted % 250 == 0) job.Step(DeploymentSteps.Prepare, "running", $"{extracted:N0} files extracted"); }, job.CancellationToken));
             job.Step(DeploymentSteps.Prepare, "done", $"{extracted:N0} files extracted");
 
             var plan = new DeploymentPlan(job.PackageId, packageFileName, backupPath,
                 selected.Select(item => new DeploymentModulePlan(item.Module.Id, item.Module.Name, item.Module.TargetPath, item.Mode, item.Exclusions,
                     item.Module.AppPoolName, item.Module.ServiceName, Path.Combine(staging, item.Module.Name))).ToList(),
                 autoRestore);
-            var manifest = await executor.DeployAsync(plan, job, CancellationToken.None);
+            var manifest = await executor.DeployAsync(plan, job, job.CancellationToken);
             manifestJson = JsonSerializer.Serialize(manifest, Json);
             finalStatus = DeploymentPackageStatuses.Deployed;
             job.Log("info", "Deployment completed.");
             job.Finish("succeeded", null);
+        }
+        catch (DeploymentCancelledException exception)
+        {
+            // Before any file changed the package is ready to deploy again; after patching it is deployed (only the wait
+            // for app pools and services to start was cancelled) and can be rolled back.
+            cancelled = true;
+            error = exception.Message;
+            finalStatus = exception.FilesChanged ? DeploymentPackageStatuses.Deployed : DeploymentPackageStatuses.Uploaded;
+            job.Finish("cancelled", exception.Message);
+        }
+        catch (OperationCanceledException) when (job.CancelRequested)
+        {
+            // Cancelled while extracting or backing up: no module file was touched and nothing was stopped.
+            cancelled = true;
+            error = "Deployment cancelled before any files were changed.";
+            finalStatus = DeploymentPackageStatuses.Uploaded;
+            job.FailRunningStep("Cancelled");
+            job.Log("warn", error);
+            job.Finish("cancelled", error);
         }
         catch (DeploymentFailedException exception)
         {
@@ -314,6 +374,7 @@ public sealed class DeploymentJobService(
             TryDeleteDirectory(staging);
             var eventKind = finalStatus switch
             {
+                _ when cancelled => DeploymentEventKinds.DeployCancelled,
                 DeploymentPackageStatuses.Deployed => DeploymentEventKinds.Deployed,
                 DeploymentPackageStatuses.Restored => DeploymentEventKinds.Restored,
                 _ => DeploymentEventKinds.DeployFailed
@@ -322,6 +383,15 @@ public sealed class DeploymentJobService(
             {
                 package.Status = finalStatus;
                 package.Error = Truncate(error);
+                if (finalStatus == DeploymentPackageStatuses.Uploaded)
+                {
+                    // Cancelled before any change: nothing to roll back, and the unused backup is removed.
+                    package.DeployedAtUtc = null;
+                    package.ManifestJson = null;
+                    TryDeleteBackup(backupPath);
+                    package.BackupPath = null;
+                    return;
+                }
                 package.ManifestJson = manifestJson ?? ReadManifest(backupPath);
                 // Nothing changed if no backup exists, or the deployment was restored; don't offer it for rollback.
                 if (finalStatus == DeploymentPackageStatuses.Restored || !DeploymentBackupFormats.Exists(backupPath)) package.DeployedAtUtc = null;
@@ -330,18 +400,27 @@ public sealed class DeploymentJobService(
         }
     }
 
-    private async Task RunRollbackAsync(Job job, string backupPath, string? manifestJson)
+    private async Task RunRollbackAsync(Job job, string backupPath, string? manifestJson, string previousStatus)
     {
         string status = DeploymentPackageStatuses.Failed;
         string? error = null;
+        var cancelled = false;
         try
         {
             var manifest = JsonSerializer.Deserialize<DeploymentManifest>(manifestJson ?? ReadManifest(backupPath) ?? throw new InvalidOperationException("The backup has no deployment manifest."), Json)
                 ?? throw new InvalidOperationException("The deployment manifest could not be read.");
-            await executor.RollbackAsync(backupPath, manifest, job, CancellationToken.None);
+            await executor.RollbackAsync(backupPath, manifest, job, job.CancellationToken);
             status = DeploymentPackageStatuses.RolledBack;
             job.Log("info", "Rollback completed.");
             job.Finish("succeeded", null);
+        }
+        catch (DeploymentCancelledException exception)
+        {
+            // Before any file changed the package keeps its previous status; after restoring it is rolled back.
+            cancelled = true;
+            error = exception.Message;
+            status = exception.FilesChanged ? DeploymentPackageStatuses.RolledBack : previousStatus;
+            job.Finish("cancelled", exception.Message);
         }
         catch (Exception exception)
         {
@@ -353,12 +432,12 @@ public sealed class DeploymentJobService(
         finally
         {
             var rolledBack = status == DeploymentPackageStatuses.RolledBack;
-            await SaveOutcomeAsync(job, rolledBack ? DeploymentEventKinds.RolledBack : DeploymentEventKinds.RollbackFailed,
-                Truncate(job.OutcomeDetail(rolledBack ? null : error)), package =>
+            var eventKind = cancelled ? DeploymentEventKinds.RollbackCancelled : rolledBack ? DeploymentEventKinds.RolledBack : DeploymentEventKinds.RollbackFailed;
+            await SaveOutcomeAsync(job, eventKind, Truncate(job.OutcomeDetail(rolledBack && !cancelled ? null : error)), package =>
             {
                 package.Status = status;
-                package.Error = Truncate(error);
-                if (status == DeploymentPackageStatuses.RolledBack) package.RolledBackAtUtc = DateTime.UtcNow;
+                package.Error = cancelled && !rolledBack ? null : Truncate(error);
+                if (rolledBack) package.RolledBackAtUtc = DateTime.UtcNow;
             });
         }
     }
@@ -394,6 +473,17 @@ public sealed class DeploymentJobService(
     }
 
     private static string? Truncate(string? value) => value is null || value.Length <= 2000 ? value : value[..2000];
+
+    private static void TryDeleteBackup(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+            else if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
 
     private static void TryDeleteDirectory(string path)
     {

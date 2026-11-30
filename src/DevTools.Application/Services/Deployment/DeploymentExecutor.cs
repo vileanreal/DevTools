@@ -33,6 +33,16 @@ public sealed class DeploymentFailedException(string message, bool restored, Exc
     public bool Restored { get; } = restored;
 }
 
+/// <summary>
+/// The user cancelled. <see cref="FilesChanged"/> is false when it happened before any module file changed (preparing,
+/// backing up or stopping; stopped app pools and services were started again), and true when it happened while waiting
+/// for app pools and services to start after the files were already deployed or restored.
+/// </summary>
+public sealed class DeploymentCancelledException(string message, bool filesChanged) : Exception(message)
+{
+    public bool FilesChanged { get; } = filesChanged;
+}
+
 public interface IDeploymentExecutor
 {
     /// <summary>Back up, stop every module's services, patch every module, then start the services again.</summary>
@@ -87,15 +97,18 @@ public sealed class DeploymentExecutor(IPackageArchiveService archives, ISystemS
         var targets = ServiceTargets(plan.Modules.Select(module => (module.ModuleName, module.AppPoolName, module.ServiceName)));
         var wasRunning = new List<ServiceTarget>();
         var patchStarted = false;
+        var patched = false;
         try
         {
-            wasRunning = await StopAllAsync(targets, reporter, cancellationToken);
-            patchStarted = true;
+            await StopAllAsync(targets, wasRunning, reporter, cancellationToken);
+            // Patching can't be cancelled (a half-copied module is worse than waiting). The reporter stops accepting
+            // cancel requests once this step runs, so a request made before it is caught by the check below.
             reporter.Step(DeploymentSteps.Patch, "running");
+            cancellationToken.ThrowIfCancellationRequested();
+            patchStarted = true;
             foreach (var module in plan.Modules)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var (copied, deleted, skipped) = await Task.Run(() => PatchModule(module, reporter, cancellationToken), cancellationToken);
+                var (copied, deleted, skipped) = await Task.Run(() => PatchModule(module, reporter, CancellationToken.None));
                 reporter.Log("info", $"{module.ModuleName}: {copied:N0} file(s) copied to {module.TargetPath}.");
                 var added = manifest.Modules.First(item => item.ModuleId == module.ModuleId).AddedFiles.Count;
                 var parts = new List<string> { $"{copied:N0} copied ({added:N0} new, {Math.Max(0, copied - added):N0} replaced)" };
@@ -104,12 +117,30 @@ public sealed class DeploymentExecutor(IPackageArchiveService archives, ISystemS
                 reporter.Summary($"{module.ModuleName} — {(module.Mode == DeploymentModes.Full ? "whole package" : "partial update")}: {string.Join(", ", parts)}");
             }
             reporter.Step(DeploymentSteps.Patch, "done", $"{plan.Modules.Count} module(s) patched");
+            patched = true;
             await StartAllAsync(wasRunning, reporter, cancellationToken);
             return manifest;
         }
-        catch (Exception exception) when (exception is not DeploymentFailedException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && patched)
         {
-            var reason = exception is OperationCanceledException ? "The deployment was cancelled." : exception.Message;
+            // Cancelled while waiting for app pools/services to start: the new files are in place, so nothing is restored.
+            const string message = "Cancelled while waiting for app pools and services to start. The new files are deployed; start the remaining app pools and services yourself, or use Rollback.";
+            reporter.FailRunningStep("Cancelled while waiting");
+            reporter.Log("warn", message);
+            throw new DeploymentCancelledException(message, filesChanged: true);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !patchStarted)
+        {
+            reporter.FailRunningStep("Cancelled");
+            reporter.Log("warn", "Deployment cancelled before any files were changed.");
+            await TryStartAsync(wasRunning, reporter);
+            throw new DeploymentCancelledException(wasRunning.Count > 0
+                ? "Deployment cancelled before any files were changed. App pools and services that were stopped were started again."
+                : "Deployment cancelled before any files were changed.", filesChanged: false);
+        }
+        catch (Exception exception) when (exception is not DeploymentFailedException and not DeploymentCancelledException)
+        {
+            var reason = exception.Message;
             reporter.Log("error", reason);
             reporter.FailRunningStep(reason);
             if (!plan.AutoRestore)
@@ -129,7 +160,14 @@ public sealed class DeploymentExecutor(IPackageArchiveService archives, ISystemS
                 reporter.Step(DeploymentSteps.Restore, "running");
                 foreach (var module in manifest.Modules) await Task.Run(() => RestoreModule(plan.BackupPath, module, reporter, CancellationToken.None));
                 reporter.Step(DeploymentSteps.Restore, "done", "Previous files restored");
-                await StartAllAsync(wasRunning, reporter, CancellationToken.None);
+                await StartAllAsync(wasRunning, reporter, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                var message = $"{reason} The previous files were restored, but the wait for app pools and services to start was cancelled; start them yourself.";
+                reporter.FailRunningStep("Cancelled while waiting");
+                reporter.Log("warn", message);
+                throw new DeploymentFailedException(message, restored: true, exception);
             }
             catch (Exception restoreException)
             {
@@ -145,15 +183,34 @@ public sealed class DeploymentExecutor(IPackageArchiveService archives, ISystemS
     {
         if (!DeploymentBackupFormats.Exists(backupPath)) throw new InvalidOperationException($"The backup {Path.GetFileName(backupPath)} no longer exists.");
         var targets = ServiceTargets(manifest.Modules.Select(module => (module.ModuleName, module.AppPoolName, module.ServiceName)));
-        var wasRunning = await StopAllAsync(targets, reporter, cancellationToken);
-        reporter.Step(DeploymentSteps.Restore, "running");
-        foreach (var module in manifest.Modules)
+        var wasRunning = new List<ServiceTarget>();
+        try
         {
+            await StopAllAsync(targets, wasRunning, reporter, cancellationToken);
+            // Restoring files can't be cancelled; a request made before this step is caught by the check below.
+            reporter.Step(DeploymentSteps.Restore, "running");
             cancellationToken.ThrowIfCancellationRequested();
-            await Task.Run(() => RestoreModule(backupPath, module, reporter, cancellationToken), cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            reporter.FailRunningStep("Cancelled");
+            reporter.Log("warn", "Rollback cancelled before any files were changed.");
+            await TryStartAsync(wasRunning, reporter);
+            throw new DeploymentCancelledException(wasRunning.Count > 0
+                ? "Rollback cancelled before any files were changed. App pools and services that were stopped were started again."
+                : "Rollback cancelled before any files were changed.", filesChanged: false);
+        }
+        foreach (var module in manifest.Modules)
+            await Task.Run(() => RestoreModule(backupPath, module, reporter, CancellationToken.None));
         reporter.Step(DeploymentSteps.Restore, "done", $"{manifest.Modules.Count} module(s) restored");
-        await StartAllAsync(wasRunning, reporter, cancellationToken);
+        try { await StartAllAsync(wasRunning, reporter, cancellationToken); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            const string message = "Cancelled while waiting for app pools and services to start. The previous files are restored; start the remaining app pools and services yourself.";
+            reporter.FailRunningStep("Cancelled while waiting");
+            reporter.Log("warn", message);
+            throw new DeploymentCancelledException(message, filesChanged: true);
+        }
     }
 
     /// <summary>Decides which existing files are backed up and which package files are new.</summary>
@@ -260,13 +317,16 @@ public sealed class DeploymentExecutor(IPackageArchiveService archives, ISystemS
         }
     }
 
-    private async Task<List<ServiceTarget>> StopAllAsync(IReadOnlyList<ServiceTarget> targets, IDeploymentReporter reporter, CancellationToken cancellationToken)
+    /// <summary>
+    /// Stops every target that is running, adding each to <paramref name="wasRunning"/> before it is stopped, so a
+    /// failure or cancel part-way through still knows which ones to start again.
+    /// </summary>
+    private async Task StopAllAsync(IReadOnlyList<ServiceTarget> targets, List<ServiceTarget> wasRunning, IDeploymentReporter reporter, CancellationToken cancellationToken)
     {
-        var wasRunning = new List<ServiceTarget>();
         if (targets.Count == 0)
         {
             reporter.Step(DeploymentSteps.Stop, "skipped", "No app pools or services configured");
-            return wasRunning;
+            return;
         }
         reporter.Step(DeploymentSteps.Stop, "running");
         foreach (var target in targets)
@@ -280,17 +340,16 @@ public sealed class DeploymentExecutor(IPackageArchiveService archives, ISystemS
                 reporter.Summary($"{Capitalize(target.Label)} was already stopped (left stopped)");
                 continue;
             }
-            reporter.Step(DeploymentSteps.Stop, "running", $"Stopping {target.Label}");
-            await runtime.ExecuteAsync(target.Kind, target.Name, "stop", cancellationToken);
+            // Recorded before stopping: if the wait is cancelled while it is still stopping, it is started again.
             wasRunning.Add(target);
+            await WaitAsync(DeploymentSteps.Stop, $"Stopping {target.Label}", "stop", target, reporter, cancellationToken);
             reporter.Log("info", $"Stopped {target.Label}.");
             reporter.Summary($"Stopped {target.Label}");
         }
         reporter.Step(DeploymentSteps.Stop, "done", $"{wasRunning.Count} stopped");
-        return wasRunning;
     }
 
-    private async Task StartAllAsync(IReadOnlyList<ServiceTarget> targets, IDeploymentReporter reporter, CancellationToken cancellationToken)
+    private async Task StartAllAsync(IReadOnlyList<ServiceTarget> targets, IDeploymentReporter reporter, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         if (targets.Count == 0)
         {
@@ -300,17 +359,46 @@ public sealed class DeploymentExecutor(IPackageArchiveService archives, ISystemS
         reporter.Step(DeploymentSteps.Start, "running");
         foreach (var target in targets)
         {
-            reporter.Step(DeploymentSteps.Start, "running", $"Starting {target.Label}");
-            await runtime.ExecuteAsync(target.Kind, target.Name, "start", cancellationToken);
+            await WaitAsync(DeploymentSteps.Start, $"Starting {target.Label}", "start", target, reporter, cancellationToken, timeout);
             reporter.Log("info", $"Started {target.Label}.");
             reporter.Summary($"Started {target.Label}");
         }
         reporter.Step(DeploymentSteps.Start, "done", $"{targets.Count} started");
     }
 
+    /// <summary>
+    /// Stops or starts one app pool/service and waits for as long as it takes (some app pools take minutes to stop);
+    /// the step shows how long it has been waiting. Only cancelling the job ends the wait early.
+    /// </summary>
+    private async Task WaitAsync(string step, string label, string action, ServiceTarget target, IDeploymentReporter reporter, CancellationToken cancellationToken, TimeSpan? timeout = null)
+    {
+        reporter.Step(step, "running", label);
+        var started = DateTime.UtcNow;
+        var work = runtime.ExecuteAsync(target.Kind, target.Name, action, cancellationToken, timeout ?? Timeout.InfiniteTimeSpan);
+        var notedLongWait = false;
+        while (await Task.WhenAny(work, Task.Delay(TimeSpan.FromSeconds(1), CancellationToken.None)) != work)
+        {
+            var elapsed = DateTime.UtcNow - started;
+            if (elapsed < TimeSpan.FromSeconds(3)) continue;
+            reporter.Step(step, "running", $"{label} — waiting {FormatElapsed(elapsed)}");
+            if (!notedLongWait && elapsed >= TimeSpan.FromSeconds(30))
+            {
+                notedLongWait = true;
+                reporter.Log("info", cancellationToken.CanBeCanceled
+                    ? $"Still waiting for {target.Label} to {action}. DevTools keeps waiting; use Cancel to stop."
+                    : $"Still waiting for {target.Label} to {action}.");
+            }
+        }
+        await work;
+    }
+
+    private static string FormatElapsed(TimeSpan value) =>
+        value.TotalMinutes < 1 ? $"{(int)value.TotalSeconds} s" : $"{(int)value.TotalMinutes} min {value.Seconds:00} s";
+
+    /// <summary>Recovery after a cancel or failure before patching: start what was stopped, but never wait forever.</summary>
     private async Task TryStartAsync(IReadOnlyList<ServiceTarget> targets, IDeploymentReporter reporter)
     {
-        try { await StartAllAsync(targets, reporter, CancellationToken.None); }
+        try { await StartAllAsync(targets, reporter, CancellationToken.None, TimeSpan.FromMinutes(5)); }
         catch (Exception exception) { reporter.Log("error", $"Could not start services again: {exception.Message}"); }
     }
 

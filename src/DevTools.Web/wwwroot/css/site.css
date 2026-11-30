@@ -667,6 +667,10 @@ html[data-theme="dark"] .service-status.status-starting,html[data-theme="dark"] 
 .deploy-error { padding:.5rem .7rem; border-radius:8px; background:color-mix(in srgb,#f04438 10%,transparent); color:#b42318; font-size:.76rem; }
 .deploy-job { border-left:4px solid var(--brand); }
 .deploy-job-failed { border-left-color:#f04438; }.deploy-job-restored { border-left-color:#f79009; }.deploy-job-succeeded { border-left-color:#12b76a; }
+.deploy-job-cancelled { border-left-color:#667085; }
+.deploy-job-actions { display:flex; align-items:center; gap:.75rem; flex:0 0 auto; }
+.deploy-job-cancel-note { color:var(--muted); font-size:.74rem; }
+.deploy-event-deploycancelled::before,.deploy-event-rollbackcancelled::before { background:#667085; }
 .deploy-job-head { display:flex; align-items:flex-start; justify-content:space-between; gap:1rem; margin-bottom:.75rem; }
 .deploy-job-head h2 { margin:.1rem 0; font-size:1.05rem; }.deploy-job-head p { margin:0; color:var(--muted); font-size:.74rem; }
 .deploy-job .deploy-error { margin-bottom:.75rem; }

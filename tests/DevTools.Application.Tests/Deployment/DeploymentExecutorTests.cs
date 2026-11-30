@@ -124,6 +124,98 @@ public sealed class DeploymentExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task StoppingAndStarting_WaitWithoutTimeLimit()
+    {
+        var plan = Plan(Module(Folder("site", ("a.dll", "1")), Folder("pkg", ("a.dll", "2")), DeploymentModes.Partial, null, appPool: "ApiPool"));
+
+        await _executor.DeployAsync(plan, new Reporter(_events), CancellationToken.None);
+
+        Assert.Equal(2, _runtime.Timeouts.Count);
+        Assert.All(_runtime.Timeouts, timeout => Assert.Equal(Timeout.InfiniteTimeSpan, timeout));
+    }
+
+    [Fact]
+    public async Task CancelWhileStopping_ChangesNoFiles_AndStartsWhatWasStopped()
+    {
+        var target = Folder("site", ("a.dll", "old"));
+        var other = Folder("svc", ("w.exe", "old"));
+        _runtime.Hang.Add("stop:windows-service:SlowSvc");
+        var plan = Plan(Module(target, Folder("pkg", ("a.dll", "new")), DeploymentModes.Partial, null, "WebApi", appPool: "ApiPool"),
+            Module(other, Folder("pkg-svc", ("w.exe", "new")), DeploymentModes.Partial, null, "Worker", service: "SlowSvc"));
+        using var cancel = new CancellationTokenSource();
+
+        var deploy = _executor.DeployAsync(plan, new Reporter(_events), cancel.Token);
+        await WaitForEventAsync("stop:windows-service:SlowSvc");
+        cancel.Cancel();
+        var exception = await Assert.ThrowsAsync<DeploymentCancelledException>(() => deploy);
+
+        Assert.False(exception.FilesChanged);
+        Assert.Equal("old", Read(target, "a.dll"));
+        Assert.Equal("old", Read(other, "w.exe"));
+        Assert.Contains("start:app-pool:ApiPool", _events);
+        Assert.Contains("start:windows-service:SlowSvc", _events);
+        Assert.DoesNotContain("step:patch:running", _events);
+    }
+
+    [Fact]
+    public async Task CancelJustBeforePatching_IsHonoured_AndChangesNoFiles()
+    {
+        var target = Folder("site", ("a.dll", "old"));
+        var plan = Plan(Module(target, Folder("pkg", ("a.dll", "new")), DeploymentModes.Partial, null, appPool: "ApiPool"));
+        using var cancel = new CancellationTokenSource();
+        // A cancel accepted at the last moment before the patch step must still stop the deployment.
+        var reporter = new Reporter(_events, (key, status) => { if (key == DeploymentSteps.Stop && status == "done") cancel.Cancel(); });
+
+        var exception = await Assert.ThrowsAsync<DeploymentCancelledException>(() => _executor.DeployAsync(plan, reporter, cancel.Token));
+
+        Assert.False(exception.FilesChanged);
+        Assert.Equal("old", Read(target, "a.dll"));
+        Assert.Contains("start:app-pool:ApiPool", _events);
+    }
+
+    [Fact]
+    public async Task CancelWhileStarting_KeepsTheNewFiles_AndDoesNotRestore()
+    {
+        var target = Folder("site", ("a.dll", "old"));
+        _runtime.Hang.Add("start:app-pool:ApiPool");
+        var plan = Plan(Module(target, Folder("pkg", ("a.dll", "new")), DeploymentModes.Partial, null, appPool: "ApiPool"));
+        using var cancel = new CancellationTokenSource();
+
+        var deploy = _executor.DeployAsync(plan, new Reporter(_events), cancel.Token);
+        await WaitForEventAsync("start:app-pool:ApiPool");
+        cancel.Cancel();
+        var exception = await Assert.ThrowsAsync<DeploymentCancelledException>(() => deploy);
+
+        Assert.True(exception.FilesChanged);
+        Assert.Equal("new", Read(target, "a.dll"));
+        Assert.DoesNotContain("step:restore:running", _events);
+    }
+
+    [Fact]
+    public async Task RollbackCancelledWhileStopping_RestoresNothing()
+    {
+        var target = Folder("site", ("a.dll", "old"));
+        var plan = Plan(Module(target, Folder("pkg", ("a.dll", "new")), DeploymentModes.Partial, null, appPool: "ApiPool"));
+        var manifest = await _executor.DeployAsync(plan, new Reporter(_events), CancellationToken.None);
+        _runtime.Hang.Add("stop:app-pool:ApiPool");
+        using var cancel = new CancellationTokenSource();
+
+        var rollback = _executor.RollbackAsync(plan.BackupPath, Roundtrip(manifest), new Reporter(_events), cancel.Token);
+        await WaitForEventAsync("stop:app-pool:ApiPool", occurrence: 2);
+        cancel.Cancel();
+        var exception = await Assert.ThrowsAsync<DeploymentCancelledException>(() => rollback);
+
+        Assert.False(exception.FilesChanged);
+        Assert.Equal("new", Read(target, "a.dll"));
+    }
+
+    private async Task WaitForEventAsync(string name, int occurrence = 1)
+    {
+        for (var attempt = 0; attempt < 200 && _events.Count(item => item == name) < occurrence; attempt++) await Task.Delay(25);
+        Assert.True(_events.Count(item => item == name) >= occurrence, $"{name} never happened.");
+    }
+
+    [Fact]
     public async Task ServicesThatWereAlreadyStopped_AreNotStarted()
     {
         _runtime.Status["windows-service:Paused"] = "Stopped";
@@ -297,9 +389,13 @@ public sealed class DeploymentExecutorTests : IDisposable
     private static DeploymentManifest Roundtrip(DeploymentManifest manifest) =>
         JsonSerializer.Deserialize<DeploymentManifest>(JsonSerializer.Serialize(manifest, DeploymentSteps.Json), DeploymentSteps.Json)!;
 
-    private sealed class Reporter(List<string> events) : IDeploymentReporter
+    private sealed class Reporter(List<string> events, Action<string, string>? onStep = null) : IDeploymentReporter
     {
-        public void Step(string key, string status, string? detail = null) { if (!events.Contains($"step:{key}:{status}") || status != "running") events.Add($"step:{key}:{status}"); }
+        public void Step(string key, string status, string? detail = null)
+        {
+            if (!events.Contains($"step:{key}:{status}") || status != "running") events.Add($"step:{key}:{status}");
+            onStep?.Invoke(key, status);
+        }
         public void Log(string level, string message) { }
         public void FailRunningStep(string? detail) => events.Add("step:failed");
         public void Summary(string line) => events.Add("summary:" + line);
@@ -309,16 +405,21 @@ public sealed class DeploymentExecutorTests : IDisposable
     {
         public Dictionary<string, string> Status { get; } = new(StringComparer.OrdinalIgnoreCase);
         public int FailStartsRemaining { get; set; }
+        /// <summary>Actions ("stop:app-pool:Pool") that never finish on their own, like an app pool that takes ages to stop.</summary>
+        public HashSet<string> Hang { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<TimeSpan?> Timeouts { get; } = [];
 
         public Task<ServiceRuntimeStatus> GetStatusAsync(string kind, string targetName, CancellationToken cancellationToken) =>
             Task.FromResult(new ServiceRuntimeStatus(Status.GetValueOrDefault($"{kind}:{targetName}", "Running"), null, DateTimeOffset.UtcNow));
 
-        public Task<ServiceRuntimeStatus> ExecuteAsync(string kind, string targetName, string action, CancellationToken cancellationToken)
+        public async Task<ServiceRuntimeStatus> ExecuteAsync(string kind, string targetName, string action, CancellationToken cancellationToken, TimeSpan? timeout = null)
         {
             events.Add($"{action}:{kind}:{targetName}");
+            Timeouts.Add(timeout);
+            if (Hang.Contains($"{action}:{kind}:{targetName}")) await Task.Delay(Timeout.Infinite, cancellationToken);
             if (action == "start" && FailStartsRemaining-- > 0) throw new InvalidOperationException($"{targetName} did not start.");
             Status[$"{kind}:{targetName}"] = action == "stop" ? "Stopped" : "Running";
-            return Task.FromResult(new ServiceRuntimeStatus(Status[$"{kind}:{targetName}"], null, DateTimeOffset.UtcNow));
+            return new ServiceRuntimeStatus(Status[$"{kind}:{targetName}"], null, DateTimeOffset.UtcNow);
         }
     }
 }

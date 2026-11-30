@@ -102,6 +102,12 @@ builder.Services.AddRateLimiter(options =>
         }));
 });
 builder.Services.AddDevToolsApplication();
+// Development only, and never on Windows: simulated services and app pools so deployments can be tried on macOS/Linux.
+// Names such as "slow-stop-90" control how long a stop or start takes (see SimulatedSystemServiceRuntime).
+var simulateServices = builder.Environment.IsDevelopment() && !OperatingSystem.IsWindows()
+    && builder.Configuration.GetValue<bool>("Development:SimulateServices");
+if (simulateServices)
+    builder.Services.AddSingleton<DevTools.Application.Services.ISystemServiceRuntime, DevTools.Application.Services.SimulatedSystemServiceRuntime>();
 builder.Services.AddDbContext<DevToolsDbContext>(options => options.UseSqlite(configurationConnectionString));
 builder.Services.AddSingleton<SqliteRegexConnectionInterceptor>();
 builder.Services.AddDbContext<LogIndexDbContext>((services, options) => options
@@ -125,6 +131,8 @@ builder.Services.AddScoped<IPatchManagementService, PatchManagementService>();
 builder.Services.AddMemoryCache(options => options.SizeLimit = 5_000);
 
 var app = builder.Build();
+if (simulateServices)
+    app.Logger.LogWarning("Development:SimulateServices is on: Windows services and IIS app pools are simulated, not controlled.");
 
 using (var scope = app.Services.CreateScope())
 {

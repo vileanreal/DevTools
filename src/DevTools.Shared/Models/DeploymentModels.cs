@@ -31,6 +31,8 @@ public static class DeploymentEventKinds
     public const string RolledBack = "RolledBack";
     public const string RollbackFailed = "RollbackFailed";
     public const string Interrupted = "Interrupted";
+    public const string DeployCancelled = "DeployCancelled";
+    public const string RollbackCancelled = "RollbackCancelled";
 }
 
 public sealed record DeploymentEventDto(string Kind, DateTimeOffset At, string? Detail);
@@ -158,7 +160,9 @@ public sealed record DeploymentJobStatus(
     DateTimeOffset StartedAt,
     DateTimeOffset? CompletedAt,
     string? Error,
-    string? BackupFileName);
+    string? BackupFileName,
+    bool CanCancel = false,
+    bool CancelRequested = false);
 
 /// <summary>Written into every backup and stored with the package so a deployment can be rolled back.</summary>
 public sealed record DeploymentManifest(
